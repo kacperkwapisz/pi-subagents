@@ -1,10 +1,12 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { type QuestionHandler, Subagent } from "./agent.ts";
 import type { AgentType } from "./agent-types.ts";
 import { type conversationSnapshot, FROM_CONVERSATION, writeConversation } from "./context.ts";
 import { PROGRESS_TOOL } from "./progress.ts";
-import { type PiCommand, RpcChild } from "./rpc.ts";
+import { leftoverTargets, listProcesses, processExists, terminate } from "./processes.ts";
+import { type AgentRecord, RECORD_TEXT_LIMIT, type RecordState, type Registry, REGISTRY_VERSION, readRegistry, writeRegistry } from "./registry.ts";
+import { type PiCommand, RpcChild, STOP_GRACE_MS } from "./rpc.ts";
 
 /** Set in every subagent's environment; pi-subagents stays passive there (no nested agents yet). */
 export const CHILD_ENV = "PI_SUBAGENTS_CHILD";
@@ -16,6 +18,11 @@ export const DEFAULT_KEEP_OPEN_MS = 30_000;
 export const MAX_KEEP_OPEN_MS = 600_000;
 /** A closed agent can still be looked at in /agents for this long, then it is forgotten. */
 export const FORGET_CLOSED_MS = 5 * 60_000;
+/** After a restart, at most this many agents are resumed at once; the rest wait their turn. */
+export const MAX_RESUMING = 3;
+/** What a resumed agent is told. */
+export const RESUME_MESSAGE =
+	"Pi restarted while you were working, so your run was cut off. Continue your task from where you stopped. Re-check anything that was running (commands, tests, servers): those processes were stopped and their results may be missing.";
 
 export interface StartRequest {
 	task: string;
@@ -56,7 +63,46 @@ export interface ManagerOptions {
 	env?: Record<string, string>;
 	/** Tests: how long a closed agent is kept (FORGET_CLOSED_MS). */
 	forgetClosedAfterMs?: number;
+	/** The Pi session the agents belong to; the session folder's name when absent. */
+	sessionId?: () => string;
+	/** How many agents resume at once after a restart (MAX_RESUMING). */
+	maxResuming?: number;
 }
+
+/** What `restore` found and did. */
+export interface RestoreSummary {
+	/** Resumed now, and waiting to resume (over the limit). */
+	resumed: string[];
+	queued: string[];
+	/** Brought back without being prompted (idle, finished or failed). */
+	restored: string[];
+	/** Processes left over from before the restart that were ended. */
+	killed: number;
+	/** Another running Pi has this session open and owns its agents: nothing was touched. */
+	ownedBy?: number;
+}
+
+/** How an agent's Pi is started, so it can be started again on its session after a restart. */
+interface Launch {
+	cwd: string;
+	/** Arguments after `--mode rpc`, without the test-only extras. */
+	args: string[];
+	keepOpenMs: number;
+}
+
+function clip(text: string | undefined): string | undefined {
+	return text && text.length > RECORD_TEXT_LIMIT ? text.slice(0, RECORD_TEXT_LIMIT) : text;
+}
+
+function recordState(agent: Subagent): RecordState | undefined {
+	if (agent.busy) return "running";
+	if (agent.state === "failed") return "failed";
+	if (agent.state === "idle") return agent.closed ? "finished" : "idle";
+	return undefined; // stopped: not kept
+}
+
+/** A process command line that is Pi (for telling whether a recorded owner still runs). */
+const PI_COMMAND = /(^|[\s/])pi(\s|$)|pi-coding-agent/;
 
 function slug(text: string): string {
 	return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "agent";
@@ -141,27 +187,16 @@ export class AgentManager {
 			writeFileSync(promptFile, type.systemPrompt, { mode: 0o600 });
 			args.push("--append-system-prompt", promptFile);
 		}
-		args.push(...(this.options.extraArgs ?? []));
-
-		const child = new RpcChild({
-			cwd: context.cwd,
-			args,
-			env: { ...this.options.env, [CHILD_ENV]: "1" },
-			pi: this.options.pi,
-		});
 		const keepOpenMs = Math.min(MAX_KEEP_OPEN_MS, Math.max(0, request.keepOpenMs ?? DEFAULT_KEEP_OPEN_MS));
+		const launch: Launch = { cwd: context.cwd, args, keepOpenMs };
+		const child = this.launcher(launch)();
 		const agent = new Subagent(
 			{ name, type: type.name, task: request.task, model: model ?? "", thinking, sessionFile, withConversation },
 			child,
 			this.options.askQuestion,
 			keepOpenMs,
 		);
-		agent.onChange(() => {
-			if (agent.closed) this.forgetLater(name, agent);
-			this.changed();
-		});
-		agent.onSettled((detached, interrupted) => this.finished(agent, { detached, stoppedByUser: false, interrupted }));
-		this.agents.set(name, agent);
+		this.add(agent, launch);
 		child.start();
 		this.changed();
 		try {
@@ -173,6 +208,172 @@ export class AgentManager {
 		return agent;
 	}
 
+	private launcher(launch: Launch): () => RpcChild {
+		return () =>
+			new RpcChild({
+				cwd: launch.cwd,
+				args: [...launch.args, ...(this.options.extraArgs ?? [])],
+				env: { ...this.options.env, [CHILD_ENV]: "1" },
+				pi: this.options.pi,
+			});
+	}
+
+	private add(agent: Subagent, launch: Launch): void {
+		const name = agent.info.name;
+		this.launches.set(agent, launch);
+		agent.onChange(() => {
+			if (agent.closed) this.forgetLater(name, agent);
+			this.changed();
+		});
+		agent.onSettled((detached, interrupted) => {
+			if (this.resuming.delete(agent)) this.resumeNext();
+			this.finished(agent, { detached, stoppedByUser: false, interrupted });
+		});
+		this.agents.set(name, agent);
+	}
+
+	private readonly launches = new WeakMap<Subagent, Launch>();
+	/** Restored agents waiting for their turn to resume, and those resuming now. */
+	private readonly resumeQueue: Subagent[] = [];
+	private readonly resuming = new Set<Subagent>();
+	/** Pi is shutting down: the registry keeps what it had, so agents can resume next time. */
+	private suspended = false;
+	private lastWritten?: string;
+
+	private sessionId(): string {
+		return this.options.sessionId?.() ?? basename(this.options.sessionDir());
+	}
+
+	/** This session's agents as the registry stores them. */
+	records(): AgentRecord[] {
+		const records: AgentRecord[] = [];
+		for (const agent of this.agents.values()) {
+			const state = recordState(agent);
+			const launch = this.launches.get(agent);
+			if (!state || !launch) continue;
+			const proc = agent.process;
+			records.push({
+				name: agent.info.name,
+				type: agent.info.type,
+				task: agent.info.task,
+				cwd: launch.cwd,
+				sessionFile: agent.info.sessionFile,
+				args: launch.args,
+				model: agent.info.model,
+				thinking: agent.info.thinking,
+				keepOpenMs: launch.keepOpenMs,
+				withConversation: agent.info.withConversation,
+				state,
+				midRun: state === "running",
+				pid: proc?.pid,
+				spawnedAt: proc?.spawnedAt,
+				result: clip(agent.result),
+				error: clip(agent.error),
+				updatedAt: 0,
+			});
+		}
+		return records;
+	}
+
+	/** Writes the registry when something it keeps has changed. */
+	private persist(): void {
+		if (this.suspended) return;
+		const agents = this.records();
+		// This runs on every streamed token, so compare without the (long) answers: they only
+		// change when a run ends, which changes the state too.
+		const key = JSON.stringify(agents.map((record) => ({ ...record, result: record.result?.length, error: record.error })));
+		if (key === this.lastWritten) return;
+		// No registry for sessions that never had agents.
+		if (this.lastWritten === undefined && agents.length === 0) return;
+		this.lastWritten = key;
+		const now = Date.now();
+		const registry: Registry = {
+			version: REGISTRY_VERSION,
+			parentSessionId: this.sessionId(),
+			ownerPid: process.pid,
+			agents: agents.map((record) => ({ ...record, updatedAt: now })),
+		};
+		try {
+			writeRegistry(this.options.sessionDir(), registry);
+		} catch {
+			// The agents work without it; they just won't resume after a restart.
+			this.lastWritten = undefined;
+		}
+	}
+
+	/**
+	 * Brings back this session's agents from before Pi restarted (see the registry). Leftover
+	 * processes of theirs are ended first. Agents that were working start again on their own
+	 * session and are told to carry on, at most `maxResuming` at once; the others come back as
+	 * they were, without being prompted.
+	 */
+	async restore(): Promise<RestoreSummary> {
+		const summary: RestoreSummary = { resumed: [], queued: [], restored: [], killed: 0 };
+		const registry = readRegistry(this.options.sessionDir());
+		if (!registry || registry.parentSessionId !== this.sessionId() || registry.agents.length === 0) return summary;
+		if (registry.ownerPid !== process.pid && processExists(registry.ownerPid)) {
+			const owner = listProcesses().find((proc) => proc.pid === registry.ownerPid);
+			if (owner && PI_COMMAND.test(owner.command)) return { ...summary, ownedBy: registry.ownerPid };
+		}
+
+		const table = listProcesses();
+		const leftovers = registry.agents
+			.filter((record) => record.pid !== undefined)
+			.map((record) =>
+				leftoverTargets(record.pid!, record.spawnedAt ?? 0, (command) => command.includes("--mode rpc") && command.includes(record.sessionFile), table),
+			);
+		summary.killed = leftovers.reduce((sum, leftover) => sum + leftover.count, 0);
+		await Promise.all(leftovers.map((leftover) => terminate(leftover.targets, STOP_GRACE_MS)));
+
+		const toResume: Subagent[] = [];
+		for (const record of registry.agents) {
+			if (this.agents.has(record.name) || !existsSync(record.sessionFile)) continue;
+			// The system prompt file goes with the agent; without it the agent still runs.
+			const args = [...record.args];
+			const prompt = args.indexOf("--append-system-prompt");
+			if (prompt !== -1 && !existsSync(args[prompt + 1] ?? "")) args.splice(prompt, 2);
+			const launch: Launch = { cwd: record.cwd, args, keepOpenMs: record.keepOpenMs };
+			const agent = new Subagent(
+				{
+					name: record.name,
+					type: record.type,
+					task: record.task,
+					model: record.model,
+					thinking: record.thinking,
+					sessionFile: record.sessionFile,
+					withConversation: record.withConversation,
+				},
+				this.launcher(launch),
+				this.options.askQuestion,
+				record.keepOpenMs,
+			);
+			this.add(agent, launch);
+			const state = record.midRun ? "running" : record.state === "running" ? "idle" : record.state;
+			agent.restore(state, record);
+			if (state === "running") toResume.push(agent);
+			else summary.restored.push(record.name);
+		}
+		const limit = Math.max(1, this.options.maxResuming ?? MAX_RESUMING);
+		toResume.forEach((agent, index) => (index < limit ? summary.resumed : summary.queued).push(agent.info.name));
+		this.resumeQueue.push(...toResume);
+		this.resumeNext();
+		this.changed();
+		return summary;
+	}
+
+	/** Resumes waiting agents while fewer than the limit are resuming. */
+	private resumeNext(): void {
+		const limit = Math.max(1, this.options.maxResuming ?? MAX_RESUMING);
+		while (this.resuming.size < limit && this.resumeQueue.length > 0) {
+			const agent = this.resumeQueue.shift()!;
+			if (agent.closed || this.agents.get(agent.info.name) !== agent) continue;
+			this.resuming.add(agent);
+			agent.resume(RESUME_MESSAGE).catch(() => {
+				// Its process failed to start or exited: it is marked failed and settles on its own.
+			});
+		}
+	}
+
 	/** Ends an agent and forgets it. `byUser`: the user stopped it, not the model. */
 	async stop(name: string, options: { byUser?: boolean } = {}): Promise<void> {
 		const agent = this.agents.get(name);
@@ -180,8 +381,15 @@ export class AgentManager {
 		// A user stopping a background agent mid-run is news for the model; a stop it asked for isn't.
 		if (options.byUser && agent.busy && !agent.waitedOn) this.finished(agent, { detached: true, stoppedByUser: true });
 		this.forget(name);
+		this.dequeue(agent);
 		await agent.stop();
 		this.changed();
+	}
+
+	private dequeue(agent: Subagent): void {
+		const queued = this.resumeQueue.indexOf(agent);
+		if (queued !== -1) this.resumeQueue.splice(queued, 1);
+		if (this.resuming.delete(agent)) this.resumeNext();
 	}
 
 	private readonly forgetTimers = new Map<Subagent, ReturnType<typeof setTimeout>>();
@@ -220,14 +428,34 @@ export class AgentManager {
 		await Promise.all(this.list().map((agent) => this.stop(agent.info.name)));
 	}
 
+	/**
+	 * Pi is shutting down (quit, reload, or switching session): ends every agent's processes but
+	 * keeps the registry as it was, so the agents that were working resume next time.
+	 */
+	async shutdown(): Promise<void> {
+		this.persist();
+		this.suspended = true;
+		this.resumeQueue.length = 0;
+		this.resuming.clear();
+		for (const timer of this.forgetTimers.values()) clearTimeout(timer);
+		this.forgetTimers.clear();
+		const agents = this.list();
+		this.agents.clear();
+		await Promise.all(agents.map((agent) => agent.suspend()));
+		this.changed();
+	}
+
+	/** A name not used by an agent of this session, now or earlier (its transcript is kept). */
 	private uniqueName(base: string): string {
-		if (!this.agents.has(base)) return base;
+		const taken = (name: string) => this.agents.has(name) || existsSync(join(this.options.sessionDir(), `${name}.jsonl`));
+		if (!taken(base)) return base;
 		let n = 2;
-		while (this.agents.has(`${base}-${n}`)) n++;
+		while (taken(`${base}-${n}`)) n++;
 		return `${base}-${n}`;
 	}
 
 	private changed(): void {
+		this.persist();
 		for (const listener of this.listeners) listener();
 	}
 }

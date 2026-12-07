@@ -89,7 +89,7 @@ replace included ones with the same name.
 
 Each agent is `pi --mode rpc` started with your Pi, model and thinking level. Its session file
 is kept in `~/.pi/agent/subagents/`. Agents end when they close after finishing, when you stop
-them, or when you quit Pi.
+them, or when you quit Pi (see [Restarts](#restarts) for what happens next time).
 
 For the model there are five tools: `agent_start` (one or more agents; waits for their answers
 unless told not to; per agent you can set its type, model, thinking level and how long it stays
@@ -101,6 +101,50 @@ When an agent fails, or can't start, its error includes the provider's status pa
 model can tell an outage from a problem on your side. This needs
 [pi-subscription-usage](https://github.com/kacperkwapisz/pi-subscription-usage); without it,
 errors look as before.
+
+## Restarts
+
+When Pi stops (you quit, `/reload`, switch session, or Pi crashes) while agents are working,
+they pick up again the next time this session opens (`pi -c`, `/resume`, `/reload`):
+
+- An agent that was working starts again on its own session file (`pi --session <file>`), so it
+  keeps everything it had done, and is told that Pi restarted, to carry on from where it
+  stopped and to re-check anything that was running. At most 3 resume at once; the others wait
+  for a free slot, so a restart doesn't start every agent together. Their results come back
+  like any background agent's.
+- Agents that had finished come back to the list as they were, without being prompted:
+  `agent_wait` gives their answer and `agent_send` gives an open one more work (its Pi starts
+  then).
+- You get a one-line notice, and the main agent gets a message naming the agents that came
+  back, in case it was waiting for them.
+
+A new session (`/new`) or a fork (`/fork`, `/clone`) starts without agents; the original
+session keeps its own and resumes them when you go back to it. If another Pi still has the
+session open, its agents are left alone.
+
+The list lives in `agents.json` in the session's folder,
+`~/.pi/agent/subagents/<session id>/`, next to the agents' session files. It is rewritten
+whole (written to a temporary file, then renamed) whenever an agent's state changes, and holds
+each agent's name, type, task, session file, folder, model and thinking level, the arguments it
+was started with, how long it stays open, its state (running, idle, finished or failed),
+whether it was mid-run, its last answer or error, and its Pi's process id.
+
+### No leftover processes
+
+Each agent's Pi runs in its own process group. Stopping an agent (or closing it, or quitting
+Pi) sends SIGTERM to that group and to the groups of everything it started, since Pi's bash
+tool runs each command in a group of its own, then SIGKILL to whatever is left 2 seconds later.
+So a test run or dev server an agent started ends with the agent. An agent whose Pi loses its
+parent (Pi crashed) ends what it started before it exits.
+
+On the next start, if `agents.json` names an agent whose old Pi or its process group is still
+around, those processes are ended before the agent resumes. The old Pi is only touched if its
+command line is still that agent's (`--mode rpc` with its session file); if its Pi is gone,
+only processes left in its process group that started after it did are ended.
+
+Not covered: a command an agent sends to the background itself (`cmd &`, `nohup`, `setsid`)
+leaves the agent's process tree when its bash call returns, so it isn't found. Pi's own
+cleanup doesn't track those either.
 
 ## For other extensions
 

@@ -1,6 +1,6 @@
 {
   "name": "pi-subagents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Subagents for Pi you can watch and steer, each running in its own Pi process with your extensions.",
   "type": "module",
   "license": "MIT",
