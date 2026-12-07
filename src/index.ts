@@ -2,8 +2,9 @@ import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey } from "@earendil-works/pi-tui";
 import type { Subagent } from "./agent.ts";
-import { AgentManager, CHILD_ENV, type ManagerOptions } from "./manager.ts";
+import { AgentManager, CHILD_ENV, type ManagerOptions, type RestoreSummary } from "./manager.ts";
 import type { UiRequest } from "./rpc.ts";
+import { terminateDescendants } from "./processes.ts";
 import { registerProgressTool } from "./progress.ts";
 import { Questions } from "./questions.ts";
 import { annotateFailures } from "./status.ts";
@@ -50,6 +51,8 @@ export function createPiSubagents(overrides: Partial<ManagerOptions> = {}, onMan
 		// Inside a subagent: only the tool for reporting progress (no nested agents yet).
 		if (process.env[CHILD_ENV]) {
 			registerProgressTool(pi);
+			// Whatever this agent started ends with it, however it was stopped.
+			pi.on("session_shutdown", () => terminateDescendants(1_000));
 			return;
 		}
 
@@ -57,6 +60,7 @@ export function createPiSubagents(overrides: Partial<ManagerOptions> = {}, onMan
 		const questions = new Questions((agent, request) => askInParent(current, agent, request));
 		const manager = new AgentManager({
 			sessionDir: () => join(getAgentDir(), "subagents", current?.sessionManager.getSessionId() ?? "session"),
+			sessionId: () => current?.sessionManager.getSessionId() ?? "session",
 			askQuestion: (agent, request) => questions.ask(agent, request),
 			...overrides,
 		});
@@ -146,9 +150,12 @@ export function createPiSubagents(overrides: Partial<ManagerOptions> = {}, onMan
 		});
 
 		let stopListening: (() => void) | undefined;
-		pi.on("session_start", (_event, ctx) => {
+		pi.on("session_start", (event, ctx) => {
 			current = ctx;
 			widget.update();
+			// The same session again (Pi restarted, /reload, /resume): its agents come back. A new
+			// session or a fork starts without any.
+			if (RESTORE_REASONS.has(event.reason)) void restore(ctx);
 			if (ctx.mode !== "tui") return;
 			// ← in an empty editor opens the browser while there are agents; otherwise ← is untouched.
 			stopListening?.();
@@ -169,16 +176,65 @@ export function createPiSubagents(overrides: Partial<ManagerOptions> = {}, onMan
 			stopListening?.();
 			stopListening = undefined;
 			widget.dispose();
-			await manager.stopAll();
+			// Ends the agents' processes but remembers them, so working ones resume next time.
+			await manager.shutdown();
 			current = undefined;
 		});
+
+		const restore = async (ctx: ExtensionContext) => {
+			let summary: RestoreSummary;
+			try {
+				summary = await manager.restore();
+			} catch (error) {
+				if (ctx.hasUI) ctx.ui.notify(`Could not restore agents: ${error instanceof Error ? error.message : String(error)}`, "error");
+				return;
+			}
+			const message = restoreMessage(summary);
+			if (!message) return;
+			if (ctx.hasUI) ctx.ui.notify(message.notice, summary.ownedBy ? "warning" : "info");
+			pi.sendMessage({ customType: RESTORED_MESSAGE, content: message.content, display: true, details: summary }, { triggerTurn: false });
+		};
 
 		registerTools(pi, manager);
 	};
 }
 
+const RESTORE_REASONS = new Set(["startup", "reload", "resume"]);
+
+/** The one-line notice for the user and the message for the main agent after a restore; none when nothing came back. */
+export function restoreMessage(summary: RestoreSummary): { notice: string; content: string } | undefined {
+	if (summary.ownedBy) {
+		const text = `This session's agents belong to another Pi that is still running (pid ${summary.ownedBy}), so they were left alone.`;
+		return { notice: text, content: text };
+	}
+	const working = [...summary.resumed, ...summary.queued];
+	if (working.length === 0 && summary.restored.length === 0) return undefined;
+	const list = (names: string[]) => names.join(", ");
+	const parts: string[] = [];
+	if (summary.resumed.length > 0) parts.push(`resumed ${list(summary.resumed)}`);
+	if (summary.queued.length > 0) parts.push(`${list(summary.queued)} will resume after them`);
+	if (summary.restored.length > 0) parts.push(`restored ${list(summary.restored)}`);
+	const killed = summary.killed > 0 ? ` Ended ${summary.killed} leftover process${summary.killed === 1 ? "" : "es"}.` : "";
+	const notice = `Pi restarted: ${parts.join("; ")}.${killed}`;
+	const lines = ["Pi restarted, and the subagents of this session came back."];
+	if (working.length > 0) {
+		lines.push(
+			`These were working when Pi stopped and have been told to continue their task: ${list(working)}.` +
+				(summary.queued.length > 0 ? ` ${list(summary.queued)} start as the first ones finish, so they don't all start at once.` : "") +
+				" Their results come back on their own when they finish; use agent_wait if you were waiting for them.",
+		);
+	}
+	if (summary.restored.length > 0) {
+		lines.push(`These were not working and are listed again without being prompted: ${list(summary.restored)}. agent_list shows them.`);
+	}
+	if (summary.killed > 0) lines.push(`${summary.killed} process${summary.killed === 1 ? "" : "es"} they had left running ${summary.killed === 1 ? "was" : "were"} ended.`);
+	return { notice, content: lines.join("\n") };
+}
+
 /** Chat messages that bring a background agent's result to the main agent. */
 const RESULT_MESSAGE = "pi-subagents-result";
+/** The chat message that says which agents came back after a restart. */
+export const RESTORED_MESSAGE = "pi-subagents-restored";
 
 /**
  * For other extensions (such as a goal loop's wait), over pi.events, in the same shape as

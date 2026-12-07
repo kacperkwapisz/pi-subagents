@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
+import { POSIX, terminateTree } from "./processes.ts";
 
 /** A record a child Pi writes in RPC mode: a session event, a response, or an extension UI request. */
 export interface RpcRecord {
@@ -48,6 +49,8 @@ interface Pending {
 }
 
 const STDERR_LIMIT = 64 * 1024;
+/** How long a stopped agent (and what it started) gets to exit before SIGKILL. */
+export const STOP_GRACE_MS = 2_000;
 
 /**
  * One Pi process in RPC mode (JSON lines on stdin and stdout). Unlike Pi's `RpcClient`, it
@@ -62,6 +65,8 @@ export class RpcChild {
 	private nextId = 1;
 	private stderr = "";
 	private exitError?: Error;
+	/** When the process was started (ms since the epoch). */
+	spawnedAt?: number;
 	readonly exited: Promise<void>;
 	private markExited!: () => void;
 
@@ -76,8 +81,11 @@ export class RpcChild {
 			cwd: this.options.cwd,
 			env: { ...process.env, ...this.options.env },
 			stdio: ["pipe", "pipe", "pipe"],
+			// Its own process group, so stopping it can end everything it started (see stop()).
+			detached: POSIX,
 		});
 		this.process = child;
+		this.spawnedAt = Date.now();
 
 		let buffer = "";
 		child.stdout!.setEncoding("utf8");
@@ -134,6 +142,11 @@ export class RpcChild {
 		return () => this.uiListeners.delete(listener);
 	}
 
+	/** Its process id, which is also its process group id. */
+	get pid(): number | undefined {
+		return this.process?.pid;
+	}
+
 	get running(): boolean {
 		return !!this.process && this.process.exitCode === null && this.process.signalCode === null;
 	}
@@ -143,13 +156,23 @@ export class RpcChild {
 		return this.stderr.trim();
 	}
 
-	/** Stops the process: SIGTERM, then SIGKILL if it has not exited within a second. */
-	async stop(): Promise<void> {
+	/**
+	 * Stops the process and everything it started: SIGTERM to its process group and to the
+	 * groups of all its descendants (Pi's bash tool runs each command in a group of its own),
+	 * then SIGKILL to whatever is left after the grace period.
+	 */
+	async stop(graceMs = STOP_GRACE_MS): Promise<void> {
 		if (!this.running) return;
-		this.process!.kill("SIGTERM");
-		const timer = setTimeout(() => this.process?.kill("SIGKILL"), 1000);
+		const pid = this.process!.pid;
+		if (!POSIX || pid === undefined) {
+			this.process!.kill("SIGTERM");
+			const timer = setTimeout(() => this.process?.kill("SIGKILL"), graceMs);
+			await this.exited;
+			clearTimeout(timer);
+			return;
+		}
+		await terminateTree(pid, graceMs, this.exited);
 		await this.exited;
-		clearTimeout(timer);
 	}
 
 	private handleLine(line: string): void {

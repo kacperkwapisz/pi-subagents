@@ -124,7 +124,11 @@ export class Subagent {
 	/** Time spent running, excluding time idle. */
 	private activeMs = 0;
 	private runStartedAt?: number;
-	private readonly child: RpcChild;
+	private child?: RpcChild;
+	private launch?: () => RpcChild;
+	/** Messages sent to a restored agent while it waited to resume. */
+	private readonly waitingMessages: string[] = [];
+	private readonly askQuestion: QuestionHandler;
 	private readonly listeners = new Set<() => void>();
 	private readonly settleWaiters = new Set<() => void>();
 	private readonly settleListeners = new Set<(detached: boolean, interrupted: boolean) => void>();
@@ -132,14 +136,24 @@ export class Subagent {
 	private currentThinking?: Extract<TranscriptItem, { kind: "thinking" }>;
 	private lastAssistant?: { stopReason?: string; errorMessage?: string; text: string };
 
-	constructor(info: AgentInfo, child: RpcChild, askQuestion: QuestionHandler, keepOpenMs = 30_000) {
+	/**
+	 * `child` is the running Pi process, or how to start one: an agent restored after a restart
+	 * starts its process only when it gets work (see `resume` and `send`).
+	 */
+	constructor(info: AgentInfo, child: RpcChild | (() => RpcChild), askQuestion: QuestionHandler, keepOpenMs = 30_000) {
 		this.info = info;
 		this.keepOpenMs = keepOpenMs;
+		this.askQuestion = askQuestion;
+		if (typeof child === "function") this.launch = child;
+		else this.attach(child);
+	}
+
+	private attach(child: RpcChild): void {
 		this.child = child;
 		child.onEvent((record) => this.handleEvent(record));
-		child.onUiRequest((request) => this.handleUiRequest(request, askQuestion));
+		child.onUiRequest((request) => this.handleUiRequest(request, this.askQuestion));
 		void child.exited.then(() => {
-			if (this.state === "stopped" || this.closed) return;
+			if (this.child !== child || this.suspended || this.state === "stopped" || this.closed) return;
 			this.finishRun();
 			this.state = "failed";
 			this.error ??= child.errorOutput.split("\n").slice(-3).join("\n") || "The subagent's Pi process exited.";
@@ -150,6 +164,57 @@ export class Subagent {
 			this.wakeWaiters();
 			this.reportSettled(detached);
 		});
+	}
+
+	/** Starts its Pi process when it has none yet (a restored agent). */
+	private ensureChild(): RpcChild {
+		if (this.child) return this.child;
+		if (!this.launch) throw new Error(`${this.info.name} has no Pi process.`);
+		const child = this.launch();
+		this.attach(child);
+		child.start();
+		return child;
+	}
+
+	/** Its Pi process id (also its process group) and when that started, while it has one. */
+	get process(): { pid: number; spawnedAt: number } | undefined {
+		const pid = this.child?.pid;
+		return pid !== undefined && this.child?.running ? { pid, spawnedAt: this.child.spawnedAt ?? Date.now() } : undefined;
+	}
+
+	/**
+	 * Restores what a record says about an agent from before a restart, without a process:
+	 * `running` ones wait to be resumed, idle ones stay open for more work for their keep-open
+	 * time, finished and failed ones are closed.
+	 */
+	restore(state: "running" | "idle" | "finished" | "failed", saved: { result?: string; error?: string }): void {
+		this.result = saved.result;
+		this.error = saved.error;
+		this.transcript.push({ kind: "notice", text: `Restored after Pi restarted. Earlier work is in ${this.info.sessionFile}`, level: "info" });
+		if (state === "running") {
+			this.state = "starting";
+			this.activity = "";
+			this.status = "Waiting to resume";
+		} else if (state === "idle") {
+			this.state = "idle";
+			this.activity = "done";
+			this.scheduleClose();
+		} else {
+			this.state = state === "failed" ? "failed" : "idle";
+			this.activity = state === "failed" ? "failed" : "done";
+			this.closed = true;
+		}
+		this.changed();
+	}
+
+	/** Starts a restored agent's Pi on its own session again and tells it to carry on. */
+	async resume(message: string): Promise<void> {
+		this.status = undefined;
+		this.transcript.push({ kind: "prompt", text: message, via: "message" });
+		const prompt = [message, ...this.waitingMessages.splice(0)].join("\n\n");
+		this.beginRun();
+		await this.ensureChild().send({ type: "prompt", message: prompt });
+		void this.readState();
 	}
 
 	/** Tokens and cost so far, including the reply being written right now. */
@@ -192,14 +257,14 @@ export class Subagent {
 	async start(task: string, prompt = task): Promise<void> {
 		this.transcript.push({ kind: "prompt", text: task, via: "task" });
 		this.beginRun();
-		await this.child.send({ type: "prompt", message: prompt });
+		await this.ensureChild().send({ type: "prompt", message: prompt });
 		void this.readState(); // informational; starting doesn't wait for it
 	}
 
 	/** The model and thinking level Pi actually uses (it clamps the level to what the model supports). */
 	private async readState(): Promise<void> {
 		try {
-			const state = (await this.child.send({ type: "get_state" })) as { model?: { provider?: string; id?: string }; thinkingLevel?: string };
+			const state = (await this.child!.send({ type: "get_state" })) as { model?: { provider?: string; id?: string }; thinkingLevel?: string };
 			if (state.model?.provider && state.model.id) this.info.model = `${state.model.provider}/${state.model.id}`;
 			if (state.thinkingLevel) this.info.thinking = state.thinkingLevel;
 			this.changed();
@@ -211,22 +276,30 @@ export class Subagent {
 	/** Sends more input: steers a running agent, or starts a new run on an idle one. */
 	async send(message: string, followUp = false): Promise<void> {
 		if (this.closed) throw new Error(`${this.info.name} has finished and closed. Start a new agent for more work.`);
-		if (this.state === "stopped" || !this.child.running) throw new Error(`${this.info.name} is no longer running.`);
+		if (this.state === "stopped" || (this.child && !this.child.running)) throw new Error(`${this.info.name} is no longer running.`);
 		this.cancelClose();
+		if (!this.child && this.busy) {
+			// Restored and waiting for its turn to resume: the message goes with the resume.
+			this.transcript.push({ kind: "prompt", text: message, via: "message" });
+			this.waitingMessages.push(message);
+			this.changed();
+			return;
+		}
+		const child = this.ensureChild();
 		const via = !this.busy ? "message" : followUp ? "follow-up" : "steer";
 		this.transcript.push({ kind: "prompt", text: message, via });
 		this.changed();
 		if (this.busy) {
-			await this.child.send({ type: followUp ? "follow_up" : "steer", message });
+			await child.send({ type: followUp ? "follow_up" : "steer", message });
 		} else {
 			this.beginRun();
-			await this.child.send({ type: "prompt", message });
+			await child.send({ type: "prompt", message });
 		}
 	}
 
 	/** Stops the current run but keeps the agent, so it can be given more work. */
 	async abort(): Promise<void> {
-		if (this.busy && this.child.running) await this.child.send({ type: "abort" });
+		if (this.busy && this.child?.running) await this.child.send({ type: "abort" });
 	}
 
 	/** Ends the agent and its process. */
@@ -238,8 +311,23 @@ export class Subagent {
 		this.activity = "stopped";
 		this.changed();
 		this.wakeWaiters();
-		await this.child.stop();
+		await this.child?.stop();
 	}
+
+	/**
+	 * Ends its process because Pi itself is shutting down: unlike `stop`, the agent keeps its
+	 * state (and nobody is told it finished), so the registry can resume it next time.
+	 */
+	async suspend(): Promise<void> {
+		this.cancelClose();
+		this.suspended = true;
+		await this.child?.stop();
+		// A wait in the session being closed ends; the agent itself resumes next time.
+		this.wakeWaiters();
+	}
+
+	/** Pi is shutting down; its process is being (or has been) ended on purpose. */
+	private suspended = false;
 
 	/** Resolves when the current run has finished (or right away when it is not running). */
 	whenSettled(signal?: AbortSignal): Promise<void> {
@@ -435,7 +523,7 @@ export class Subagent {
 		this.cancelClose();
 		this.closed = true;
 		this.changed();
-		await this.child.stop();
+		await this.child?.stop();
 	}
 
 	private handleUiRequest(request: UiRequest, askQuestion: QuestionHandler): void {
@@ -455,6 +543,6 @@ export class Subagent {
 		if (!["select", "confirm", "input", "editor"].includes(request.method)) return; // status, widgets, titles: not shown
 		void askQuestion(this, request)
 			.catch(() => ({ cancelled: true }))
-			.then((answer) => this.child.respond(request.id, answer));
+			.then((answer) => this.child?.respond(request.id, answer));
 	}
 }
