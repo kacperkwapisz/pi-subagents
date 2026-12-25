@@ -2,7 +2,7 @@ import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext } from "@e
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { Subagent } from "./agent.ts";
-import { discoverAgentTypes } from "./agent-types.ts";
+import { describeAgentTypes, discoverAgentTypes } from "./agent-types.ts";
 import { conversationSnapshot } from "./context.ts";
 import { annotateFailures, statusFor } from "./status.ts";
 import { type AgentManager, DEFAULT_KEEP_OPEN_MS, MAX_AGENTS, MAX_KEEP_OPEN_MS, THINKING_LEVELS } from "./manager.ts";
@@ -116,7 +116,7 @@ function parentModel(ctx: ExtensionContext): string | undefined {
 
 export function registerTools(pi: ExtensionAPI, manager: AgentManager): void {
 	const types = discoverAgentTypes(process.cwd(), false);
-	const typeList = types.map((type) => `${type.name} (${type.description})`).join("; ");
+	const typeList = describeAgentTypes(types);
 
 	pi.registerTool({
 		name: "agent_start",

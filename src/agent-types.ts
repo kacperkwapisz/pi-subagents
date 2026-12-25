@@ -91,3 +91,8 @@ export function discoverAgentTypes(cwd: string, projectTrusted: boolean): AgentT
 	}
 	return [...byName.values()];
 }
+
+/** The types as the main model sees them, with their tools, so it can pick one that can do the task. */
+export function describeAgentTypes(types: AgentType[]): string {
+	return types.map((type) => `${type.name} (${type.description}; tools: ${type.tools?.join(", ") ?? "all"})`).join("; ");
+}

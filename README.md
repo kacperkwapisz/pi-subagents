@@ -76,7 +76,9 @@ tools: read, grep, find, ls, bash
 You are a code reviewer. ...
 ```
 
-`tools` limits what the agent can use (all of Pi's defaults otherwise). Add `model:
+`tools` limits what the agent can use (everything your Pi has otherwise); the main agent sees
+the list when it picks a type. The included types name `web_search` and `web_fetch`, which work
+when one of your extensions provides them. Add `model:
 provider/model` to give a type its own model; without it, agents use the same model and account
 as your session, and with [pi-multi-account](https://github.com/kacperkwapisz/pi-multi-account)
 they move to your next account on their own when that one hits its limit.
