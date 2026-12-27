@@ -1,9 +1,26 @@
 import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { TranscriptItem } from "../agent.ts";
+import type { AgentState, TranscriptItem } from "../agent.ts";
 import { SPINNER } from "./format.ts";
 
 const PREVIEW_LINES = 3;
+
+/**
+ * How another extension draws parts of the agents view, so it matches the rest of its Pi.
+ * Anything it leaves out, returns undefined for or fails on is drawn as usual.
+ */
+export interface ViewLook {
+	item?(item: TranscriptItem, width: number, theme: Theme): string[] | undefined;
+	stateIcon?(state: AgentState, theme: Theme): string | undefined;
+}
+
+export function attempt<T>(draw: () => T | undefined): T | undefined {
+	try {
+		return draw();
+	} catch {
+		return undefined;
+	}
+}
 
 /** A tool call in the short forms Pi itself uses: `$ npm test`, `read src/a.ts`, `grep /x/ in src`. */
 export function toolLabel(name: string, args: Record<string, unknown>): string {
@@ -46,8 +63,11 @@ export class TranscriptRenderer {
 	private readonly cache = new WeakMap<TranscriptItem, { key: string; lines: string[] }>();
 	private readonly theme: Theme;
 
-	constructor(theme: Theme) {
+	private readonly look: ViewLook;
+
+	constructor(theme: Theme, look: ViewLook = {}) {
 		this.theme = theme;
+		this.look = look;
 	}
 
 	render(items: readonly TranscriptItem[], width: number, frame: number): string[] {
@@ -64,7 +84,7 @@ export class TranscriptRenderer {
 		const key = `${width}|${JSON.stringify(item)}`;
 		const cached = this.cache.get(item);
 		if (cached?.key === key && !(item.kind === "tool" && item.status === "running")) return cached.lines;
-		const lines = this.build(item, width, frame);
+		const lines = attempt(() => this.look.item?.(item, width, this.theme)) ?? this.build(item, width, frame);
 		this.cache.set(item, { key, lines });
 		return lines;
 	}

@@ -12,6 +12,7 @@ import { answerOf, registerTools } from "./tools.ts";
 import { safely } from "./ui/safe.ts";
 import { type AgentSnapshot, renderAgentsResult, snapshot } from "./ui/tool-render.ts";
 import { AgentsBrowser } from "./ui/browser.ts";
+import type { ViewLook } from "./ui/transcript.ts";
 import { AgentsWidget } from "./ui/widget.ts";
 
 /** Asks the user a question that an extension inside a subagent asked. */
@@ -127,10 +128,12 @@ export function createPiSubagents(overrides: Partial<ManagerOptions> = {}, onMan
 			if (browserOpen || ctx.mode !== "tui") return;
 			browserOpen = true;
 			questions.setInline(true);
+			let look: ViewLook | undefined;
+			pi.events.emit(VIEW_EVENT, { use: (theirs: ViewLook) => void (look = theirs) });
 			try {
 				await ctx.ui.custom<void>(
 					(tui, theme, keybindings, done) =>
-						new AgentsBrowser({ manager, questions, theme, tui, keybindings, initial, close: () => done() }),
+						new AgentsBrowser({ manager, questions, theme, tui, keybindings, initial, look, close: () => done() }),
 					// Full screen, so nothing from the chat shows through around it.
 					{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", anchor: "center", margin: 0 } },
 				);
@@ -246,5 +249,7 @@ export const RESTORED_MESSAGE = "pi-subagents-restored";
  */
 export const QUERY_EVENT = "pi-subagents:query";
 export const FINISHED_EVENT = "pi-subagents:finished";
+/** Emitted with `{ use(look) }` when the agents view opens, so an extension can draw parts of it (see ViewLook). */
+export const VIEW_EVENT = "pi-subagents:view";
 
 export default createPiSubagents();

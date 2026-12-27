@@ -18,7 +18,7 @@ import type { AgentManager } from "../manager.ts";
 import type { PendingQuestion, Questions } from "../questions.ts";
 import { describeWork, fitLine, formatCost, formatDuration, formatModel, formatTokens, stateIcon, typePill } from "./format.ts";
 import { safeLines } from "./safe.ts";
-import { TranscriptRenderer } from "./transcript.ts";
+import { attempt, TranscriptRenderer, type ViewLook } from "./transcript.ts";
 
 const FRAME_MS = 100;
 const FLASH_MS = 2500;
@@ -60,6 +60,8 @@ export interface BrowserOptions {
 	keybindings?: KeybindingsManager;
 	/** Agent to show first. */
 	initial?: string;
+	/** Another extension's drawing of parts of this view. */
+	look?: ViewLook;
 	close: () => void;
 }
 
@@ -86,6 +88,7 @@ export class AgentsBrowser implements Component, Focusable {
 	private readonly close: () => void;
 	private layout?: Layout;
 	private readonly transcripts: TranscriptRenderer;
+	private readonly look: ViewLook;
 	private readonly steerInput = new Input({ prompt: "❯ " });
 	private readonly answerInput = new Input({ prompt: "❯ " });
 	private readonly scroll = new Map<string, Scroll>();
@@ -106,7 +109,8 @@ export class AgentsBrowser implements Component, Focusable {
 		this.keys = options.keybindings ?? getKeybindings();
 		this.close = options.close;
 		this.selected = options.initial ?? options.manager.list().find((agent) => agent.busy)?.info.name ?? options.manager.list()[0]?.info.name;
-		this.transcripts = new TranscriptRenderer(options.theme);
+		this.transcripts = new TranscriptRenderer(options.theme, options.look);
+		this.look = options.look ?? {};
 		this.steerInput.onSubmit = (value) => this.sendMessage(value, false);
 		this.answerInput.onSubmit = (value) => this.answerText(value);
 		const refresh = () => this.tui.requestRender();
@@ -363,6 +367,10 @@ export class AgentsBrowser implements Component, Focusable {
 		return lines.map((line) => pad(line, width));
 	}
 
+	private icon(state: Subagent["state"]): string {
+		return attempt(() => this.look.stateIcon?.(state, this.theme)) ?? stateIcon(this.theme, state, this.frame);
+	}
+
 	private renderHeader(width: number, agents: Subagent[]): string {
 		const t = this.theme;
 		const running = agents.filter((agent) => agent.busy).length;
@@ -387,7 +395,7 @@ export class AgentsBrowser implements Component, Focusable {
 			const asking = !!this.questions.forAgent(agent);
 			const pointer = selected ? t.fg("accent", ">") : " ";
 			const name = selected ? t.fg("accent", t.bold(agent.info.name)) : t.bold(agent.info.name);
-			lines.push(`${pointer} ${stateIcon(t, agent.state, this.frame)} ${name}`);
+			lines.push(`${pointer} ${this.icon(agent.state)} ${name}`);
 			const status = asking
 				? t.fg("warning", "? needs your answer")
 				: agent.busy
@@ -403,7 +411,7 @@ export class AgentsBrowser implements Component, Focusable {
 		const model = agent.info.model ? t.fg("dim", formatModel(agent.info.model, agent.info.thinking)) : "";
 		const left = `${t.bold(agent.info.name)} ${typePill(t, agent.info.type)} ${model}`;
 		const numbers = [
-			`${stateIcon(t, agent.state, this.frame)} ${t.fg(agent.state === "failed" ? "error" : "muted", stateWord(agent))}`,
+			`${this.icon(agent.state)} ${t.fg(agent.state === "failed" ? "error" : "muted", stateWord(agent))}`,
 			t.fg("muted", formatDuration(agent.elapsedMs)),
 			t.fg("dim", `↑${formatTokens(agent.usage.input)} ↓${formatTokens(agent.usage.output)}`),
 			t.fg("muted", formatCost(agent.usage.cost)),
@@ -412,7 +420,7 @@ export class AgentsBrowser implements Component, Focusable {
 
 		const transcript = this.transcripts.render(agent.transcript, width, this.frame);
 		if (agent.state === "failed" && agent.error) {
-			transcript.push("", t.fg("error", `✗ ${agent.error}`));
+			transcript.push("", `${this.icon("failed")} ${t.fg("error", agent.error)}`);
 			if (agent.providerStatus) transcript.push(t.fg("muted", `  ${agent.providerStatus}`));
 		}
 		const viewport = height - 2;

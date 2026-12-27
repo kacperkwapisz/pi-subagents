@@ -161,6 +161,15 @@ pi.events.on("pi-subagents:finished", ({ name, status, triggersTurn }) => { /* o
 `triggersTurn` is false when the user stopped the agent; otherwise its result starts the main
 agent's next turn.
 
+An extension that restyles Pi can draw the transcript entries and state icons of the agents view too:
+
+```ts
+pi.events.on("pi-subagents:view", ({ use }) => use({
+  item: (item, width, theme) => undefined, // lines for one entry, or undefined for the usual ones
+  stateIcon: (state, theme) => undefined,
+}));
+```
+
 ## Development
 
 ```bash

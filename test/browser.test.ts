@@ -7,6 +7,7 @@ import type { AgentManager } from "../src/manager.ts";
 import { type Answer, Questions } from "../src/questions.ts";
 import type { UiRequest } from "../src/rpc.ts";
 import { AgentsBrowser } from "../src/ui/browser.ts";
+import type { ViewLook } from "../src/ui/transcript.ts";
 
 initTheme("dark"); // Pi does this at startup; Markdown needs it
 const theme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s } as unknown as Theme;
@@ -29,7 +30,7 @@ function fakeAgent(name: string, state: Subagent["state"], transcript: Transcrip
 	return { agent, sent };
 }
 
-function setup(agents: Subagent[], rows = 30, keybindings?: KeybindingsManager) {
+function setup(agents: Subagent[], rows = 30, keybindings?: KeybindingsManager, look?: ViewLook) {
 	const stopped: string[] = [];
 	const manager = {
 		list: () => agents,
@@ -40,7 +41,7 @@ function setup(agents: Subagent[], rows = 30, keybindings?: KeybindingsManager) 
 	questions.setInline(true);
 	let closed = false;
 	const tui = { terminal: { rows }, requestRender: () => {} } as unknown as TUI;
-	const browser = new AgentsBrowser({ manager, questions, theme, tui, keybindings, close: () => (closed = true) });
+	const browser = new AgentsBrowser({ manager, questions, theme, tui, keybindings, look, close: () => (closed = true) });
 	const type = (text: string) => {
 		for (const char of text) browser.handleInput(char);
 	};
@@ -74,6 +75,26 @@ test("side by side: the agents on the left, the selected agent's live transcript
 	assert.match(text, /│ ⚠ Anthropic account 1 hit its usage limit\. Continuing on account 2\./);
 	assert.match(text, /│ Found two races\./);
 	assert.match(text, /❯ Steer auth-review…/);
+});
+
+test("another extension can draw entries and icons; the rest, and what fails, looks as usual", () => {
+	const { agent } = fakeAgent("a", "idle", [
+		{ kind: "prompt", text: "Go", via: "task" },
+		{ kind: "text", text: "Fine." },
+		{ kind: "tool", id: "1", name: "ls", args: {}, status: "done", output: "x" },
+	]);
+	const { browser } = setup([agent], 30, undefined, {
+		item(item) {
+			if (item.kind === "tool") throw new Error("broken");
+			return item.kind === "prompt" ? [`❯ ${item.text}`] : undefined;
+		},
+		stateIcon: () => "⏺",
+	});
+	const text = browser.render(120).join("\n");
+	assert.match(text, /> ⏺ a /);
+	assert.match(text, /│ ❯ Go/);
+	assert.match(text, /│ Fine\./);
+	assert.match(text, /│ ✓ ls \./);
 });
 
 test("on a narrow terminal the list is hidden and the header says which agent this is", () => {

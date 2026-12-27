@@ -8,7 +8,7 @@ export type TranscriptItem =
 	| { kind: "prompt"; text: string; via: "task" | "steer" | "follow-up" | "message" }
 	| { kind: "text"; text: string }
 	| { kind: "thinking"; text: string }
-	| { kind: "tool"; id: string; name: string; args: Record<string, unknown>; status: "running" | "done" | "error"; output: string }
+	| { kind: "tool"; id: string; name: string; args: Record<string, unknown>; status: "running" | "done" | "error"; output: string; /** The output was longer than what is kept. */ cut?: boolean }
 	| { kind: "notice"; text: string; level: "info" | "warning" | "error" }
 	/** What the agent said it is working on (its report_progress calls). */
 	| { kind: "status"; text: string };
@@ -405,7 +405,9 @@ export class Subagent {
 				);
 				if (item) {
 					item.status = record.isError ? "error" : "done";
-					item.output = contentText((record.result as { content?: unknown } | undefined)?.content).slice(0, TOOL_OUTPUT_LIMIT);
+					const output = contentText((record.result as { content?: unknown } | undefined)?.content);
+					item.output = output.slice(0, TOOL_OUTPUT_LIMIT);
+					if (output.length > TOOL_OUTPUT_LIMIT) item.cut = true;
 				}
 				// No step until the model does something; the row shows the agent's status alone.
 				this.activity = "";
