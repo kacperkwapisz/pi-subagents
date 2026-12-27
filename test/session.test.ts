@@ -158,6 +158,7 @@ test("a background agent's result starts the main agent's next turn; other exten
 	let resultTurn = "";
 	const events: unknown[] = [];
 	let runningWhileWorking: string[] | undefined;
+	let detailsWhileWorking: string[] | undefined;
 	const { session, close, main } = await startSession(
 		[
 			fauxAssistantMessage(fauxToolCall("agent_start", { agents: [{ task: "background job", name: "helper" }], wait: false })),
@@ -170,7 +171,12 @@ test("a background agent's result starts the main agent's next turn; other exten
 		],
 		(pi) => {
 			pi.on("tool_execution_end", () => {
-				pi.events.emit("pi-subagents:query", { reply: (names: string[]) => (runningWhileWorking = names) });
+				pi.events.emit("pi-subagents:query", {
+					reply: (names: string[], agents: { name: string; type: string; state: string }[]) => {
+						runningWhileWorking = names;
+						detailsWhileWorking = agents.map(({ name, type }) => `${name} ${type}`);
+					},
+				});
 			});
 			pi.events.on("pi-subagents:finished", (data) => events.push(data));
 		},
@@ -179,6 +185,7 @@ test("a background agent's result starts the main agent's next turn; other exten
 		await session.prompt("Run a helper in the background.");
 		await until(() => resultTurn !== "");
 		assert.deepEqual(runningWhileWorking, ["helper"]);
+		assert.deepEqual(detailsWhileWorking, ["helper worker"]);
 		assert.match(resultTurn, /Agent helper finished in the background\./);
 		assert.match(resultTurn, /## helper \(worker\)\nDone: background job/);
 		assert.deepEqual(events, [{ name: "helper", status: "idle", triggersTurn: true }]);

@@ -154,7 +154,7 @@ Like bg-jobs, pi-subagents answers on Pi's `pi.events` bus, so for example a goa
 for background agents:
 
 ```ts
-pi.events.emit("pi-subagents:query", { reply: (names: string[]) => { /* agents still working */ } });
+pi.events.emit("pi-subagents:query", { reply: (names, agents) => { /* agents still working, and what each is doing */ } });
 pi.events.on("pi-subagents:finished", ({ name, status, triggersTurn }) => { /* one finished */ });
 ```
 

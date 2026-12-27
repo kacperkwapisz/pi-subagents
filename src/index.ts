@@ -75,7 +75,9 @@ export function createPiSubagents(overrides: Partial<ManagerOptions> = {}, onMan
 
 		pi.events.on(QUERY_EVENT, (data) => {
 			const reply = (data as { reply?: unknown } | undefined)?.reply;
-			if (typeof reply === "function") reply(manager.list().filter((agent) => agent.busy).map((agent) => agent.info.name));
+			if (typeof reply !== "function") return;
+			const busy = manager.list().filter((agent) => agent.busy);
+			reply(busy.map((agent) => agent.info.name), busy.map(snapshot));
 		});
 
 		// A background agent (started without waiting) finished: tell the user and the main agent,
@@ -238,7 +240,8 @@ export const RESTORED_MESSAGE = "pi-subagents-restored";
 
 /**
  * For other extensions (such as a goal loop's wait), over pi.events, in the same shape as
- * bg-jobs: emit `pi-subagents:query` with `{ reply(names) }` to learn which agents are working;
+ * bg-jobs: emit `pi-subagents:query` with `{ reply(names, agents) }` to learn which agents are working,
+ * and what each is doing;
  * listen to `pi-subagents:finished` for `{ name, status, triggersTurn }`.
  */
 export const QUERY_EVENT = "pi-subagents:query";
