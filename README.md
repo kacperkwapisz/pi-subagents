@@ -78,7 +78,9 @@ You are a code reviewer. ...
 
 `tools` limits what the agent can use (everything your Pi has otherwise); the main agent sees
 the list when it picks a type. The included types name `web_search` and `web_fetch`, which work
-when one of your extensions provides them. Add `model:
+when one of your extensions provides them, and `codemode`, which Pi needs to reach your MCP
+servers: a type with a `tools` list and no `codemode` can't call them. Scout, planner and
+reviewer are told to use MCP only to look things up; that is an instruction, not a block. Add `model:
 provider/model` to give a type its own model; without it, agents use the same model and account
 as your session, and with [pi-multi-account](https://github.com/kacperkwapisz/pi-multi-account)
 they move to your next account on their own when that one hits its limit.

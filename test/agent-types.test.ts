@@ -14,8 +14,17 @@ test("every included agent type can use the web", () => {
 	}
 });
 
+test("included types with a tool limit reach MCP through codemode, and are told to only read there", () => {
+	const limited = bundled.filter((type) => type.tools);
+	assert.equal(limited.length, 3);
+	for (const type of limited) {
+		assert.ok(type.tools!.includes("codemode"), type.name);
+		assert.match(type.systemPrompt, /MCP servers.*only tools that read, search or list/, type.name);
+	}
+});
+
 test("the main model sees which tools each type has", () => {
 	const list = describeAgentTypes(bundled);
-	assert.match(list, /scout \([^)]*; tools: read, grep, find, ls, bash, web_search, web_fetch\)/);
+	assert.match(list, /scout \([^)]*; tools: read, grep, find, ls, bash, web_search, web_fetch, codemode\)/);
 	assert.match(list, /worker \([^)]*; tools: all\)/);
 });
