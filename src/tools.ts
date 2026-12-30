@@ -8,6 +8,7 @@ import { annotateFailures, statusFor } from "./status.ts";
 import { type AgentManager, DEFAULT_KEEP_OPEN_MS, MAX_AGENTS, MAX_KEEP_OPEN_MS, THINKING_LEVELS } from "./manager.ts";
 import { formatDuration } from "./ui/format.ts";
 import { safely } from "./ui/safe.ts";
+import { UserInput } from "./user-input.ts";
 import { type AgentsDetails, renderAgentsResult, renderStartCall, renderWaitCall, snapshot } from "./ui/tool-render.ts";
 
 /** Each agent's answer is capped before it goes back to the main model. */
@@ -50,6 +51,7 @@ export const DEFAULT_CHECK_IN_S = 300;
 const MAX_CHECK_IN_S = 3600;
 const STILL_WORKING =
 	"They keep working and report back on their own when they finish. Use agent_wait to wait longer, agent_send to steer them, or agent_stop to stop them.";
+const FOR_USER = "The user sent a message, so this wait ended early. Respond to it first.";
 
 function workingMessage(agents: Subagent[]): string {
 	const busy = agents.filter((agent) => agent.busy).map((agent) => agent.info.name);
@@ -59,21 +61,28 @@ function workingMessage(agents: Subagent[]): string {
 
 /**
  * Waits for agents to finish while showing their progress in the tool's output, up to the
- * check-in time. Esc (or the check-in) only ends the wait: the agents keep working and report
- * back on their own when they finish. Stopping them is up to agent_stop or the agents view.
+ * check-in time. Esc, the check-in, or a message from the user (which Pi delivers only once this
+ * tool call ends) only ends the wait: the agents keep working and report back on their own when
+ * they finish. Stopping them is up to agent_stop or the agents view.
  */
 async function waitFor(
 	agents: Subagent[],
 	signal: AbortSignal | undefined,
 	onUpdate: AgentToolUpdateCallback<AgentsDetails> | undefined,
 	ctx: ExtensionContext | undefined,
+	userInput: UserInput,
 	checkInSeconds = DEFAULT_CHECK_IN_S,
-): Promise<void> {
+): Promise<{ forUser: boolean }> {
+	let forUser = false;
 	const stopWaiting = new AbortController();
 	const working = ctx?.hasUI ? (message?: string) => ctx.ui.setWorkingMessage(message) : () => {};
 	const progress = () => {
 		working(workingMessage(agents));
 		onUpdate?.({ content: [{ type: "text", text: "Agents working…" }], details: { agents: agents.map(snapshot) } });
+		if (userInput.isWaiting(ctx)) {
+			forUser = true;
+			stopWaiting.abort();
+		}
 	};
 	const onAbort = () => stopWaiting.abort();
 	if (signal?.aborted) onAbort();
@@ -89,12 +98,13 @@ async function waitFor(
 		signal?.removeEventListener("abort", onAbort);
 		working();
 	}
+	return { forUser };
 }
 
 /** Answers for finished agents, check-ins for running ones. */
-function report(agents: Subagent[], extra: string[] = []): string {
+function report(agents: Subagent[], extra: string[] = [], forUser = false): string {
 	const parts = [...extra, ...agents.map((agent) => (agent.busy ? checkInOf(agent) : answerOf(agent)))];
-	if (agents.some((agent) => agent.busy)) parts.push(STILL_WORKING);
+	if (agents.some((agent) => agent.busy)) parts.push(forUser ? `${FOR_USER} ${STILL_WORKING}` : STILL_WORKING);
 	return parts.join("\n\n");
 }
 
@@ -122,6 +132,7 @@ function parentModel(ctx: ExtensionContext): string | undefined {
 }
 
 export function registerTools(pi: ExtensionAPI, manager: AgentManager): void {
+	const userInput = new UserInput(pi);
 	const types = discoverAgentTypes(process.cwd(), false);
 	const typeList = describeAgentTypes(types);
 
@@ -200,9 +211,9 @@ export function registerTools(pi: ExtensionAPI, manager: AgentManager): void {
 				const names = started.map((agent) => agent.info.name).join(", ");
 				return text([started.length ? `Started ${names}. Use agent_wait to get their answers.` : "", ...problems].filter(Boolean).join("\n"), started);
 			}
-			await waitFor(started, signal, onUpdate, ctx, params.checkIn);
+			const { forUser } = await waitFor(started, signal, onUpdate, ctx, userInput, params.checkIn);
 			await annotateFailures(pi.events, started);
-			return text(report(started, problems), started);
+			return text(report(started, problems, forUser), started);
 		},
 	});
 
@@ -226,9 +237,9 @@ export function registerTools(pi: ExtensionAPI, manager: AgentManager): void {
 				: manager.list().filter((agent) => agent.busy);
 			const missing = (params.names ?? []).filter((name) => !manager.get(name));
 			if (agents.length === 0) return text(missing.length ? `No agent named ${missing.join(", ")}.` : nothingRunning(manager.list()));
-			await waitFor(agents, signal, onUpdate, ctx, params.checkIn);
+			const { forUser } = await waitFor(agents, signal, onUpdate, ctx, userInput, params.checkIn);
 			await annotateFailures(pi.events, agents);
-			return text(report(agents, missing.map((name) => `No agent named ${name}.`)), agents);
+			return text(report(agents, missing.map((name) => `No agent named ${name}.`), forUser), agents);
 		},
 	});
 

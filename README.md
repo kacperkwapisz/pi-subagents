@@ -38,6 +38,8 @@ When the model starts agents in the background and carries on, their results com
 their own: you get a notification, and the main agent picks up the answer in its next turn.
 Pressing Esc while the main agent waits for agents stops the main agent, not the agents: they
 keep working and report back the same way. To stop an agent, use Ctrl+X in `/agents`.
+A message you send while the main agent waits (Enter) ends the wait, so it can answer you right
+away while the agents keep working. A follow-up (Alt+Enter) still comes after the wait.
 Waiting has a limit too: after 5 minutes the main agent gets a check-in with how far each agent
 got and decides whether to wait longer, steer it or stop it. The agents keep working meanwhile,
 and Pi's working line says which ones it is waiting for.

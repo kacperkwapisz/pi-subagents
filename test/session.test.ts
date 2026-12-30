@@ -346,6 +346,79 @@ test("a long wait checks in; the agent keeps working and reports back on its own
 	}
 });
 
+for (const start of ["agent_start", "agent_wait"]) {
+	test(`a message from the user ends ${start}'s wait; the agent keeps working and reports back`, { timeout: 90_000 }, async () => {
+		let early = "";
+		let seen = "";
+		let later = "";
+		const agents = [{ task: "long job", name: "slowpoke" }];
+		const { session, close, manager } = await startSession(
+			[
+				...(start === "agent_start"
+					? [fauxAssistantMessage(fauxToolCall("agent_start", { agents }))]
+					: [fauxAssistantMessage(fauxToolCall("agent_start", { agents, wait: false })), fauxAssistantMessage(fauxToolCall("agent_wait", {}))]),
+				(context) => {
+					early = toolResults(context).at(-1) ?? "";
+					seen = lastText(context);
+					assert.equal(manager().get("slowpoke")!.busy, true, "still working");
+					return fauxAssistantMessage("Here's your answer.");
+				},
+				(context) => {
+					later = lastText(context);
+					return fauxAssistantMessage("Got it.");
+				},
+			],
+			undefined,
+			"slow",
+		);
+		try {
+			const run = session.prompt("Run a long job.");
+			await until(() => manager().get("slowpoke")?.waitedOn === true);
+			await session.prompt("Quick question?", { streamingBehavior: "steer" });
+			await run;
+			assert.match(early, /still working[\s\S]*The user sent a message, so this wait ended early\./);
+			assert.equal(seen, "Quick question?");
+			await until(() => later !== "", 30_000);
+			assert.match(later, /Agent slowpoke finished in the background\.\n\n## slowpoke \(worker\)\nword word/);
+		} finally {
+			await close();
+		}
+	});
+}
+
+test("a follow-up from the user, or a message taken back, doesn't end the wait", { timeout: 90_000 }, async () => {
+	const seen: string[] = [];
+	let result = "";
+	const { session, close, manager } = await startSession(
+		[
+			fauxAssistantMessage(fauxToolCall("agent_start", { agents: [{ task: "long job", name: "slowpoke" }] })),
+			(context) => {
+				result = toolResults(context).at(-1) ?? "";
+				return fauxAssistantMessage("The job is done.");
+			},
+			(context) => {
+				seen.push(lastText(context));
+				return fauxAssistantMessage("Committed.");
+			},
+		],
+		undefined,
+		"slow",
+	);
+	try {
+		const run = session.prompt("Run a long job.");
+		await until(() => manager().get("slowpoke")?.waitedOn === true);
+		await session.prompt("Never mind", { streamingBehavior: "steer" });
+		session.clearQueue();
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		await session.prompt("Then commit it", { streamingBehavior: "followUp" });
+		await run;
+		assert.match(result, /^## slowpoke \(worker\)\nword word/);
+		assert.deepEqual(seen, ["Then commit it"]);
+	} finally {
+		await close();
+	}
+});
+
 test("a failed agent's answer says what the provider's status page says", { timeout: 90_000 }, async () => {
 	let answer = "";
 	const asked: string[] = [];
