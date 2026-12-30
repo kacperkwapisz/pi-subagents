@@ -3,8 +3,7 @@
  * and real child Pi processes do the work with a scripted model of their own.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type Context, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
@@ -17,6 +16,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPiSubagents } from "../src/index.ts";
 import type { AgentManager } from "../src/manager.ts";
+import { tempDir } from "./fixtures/temp-dir.ts";
 
 const CLI = join(import.meta.dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 const FIXTURE = join(import.meta.dirname, "fixtures", "scripted-child.ts");
@@ -31,7 +31,7 @@ async function startSession(
 	extra?: ExtensionFactory,
 	childScript = "echo",
 ) {
-	const dir = mkdtempSync(join(tmpdir(), "psa-session-"));
+	const dir = tempDir("psa-session-");
 	writeFileSync(join(dir, "auth.json"), JSON.stringify({ faux: { type: "api_key", key: "x" } }));
 	// The main conversation's model; subagents inherit "faux/faux-1" and get their own scripted copy.
 	let manager: AgentManager | undefined;
@@ -147,6 +147,38 @@ test("agent_wait without names waits for every agent still running", { timeout: 
 		await session.prompt("Run two jobs in the background, then wait.");
 		assert.match(answer, /## one \(worker\)\nword word/);
 		assert.match(answer, /## two \(worker\)\nword word/);
+	} finally {
+		await close();
+	}
+});
+
+test("agent_wait without names says which agents finished before it, and by name gives the answer", { timeout: 90_000 }, async () => {
+	const results: string[] = [];
+	const { session, close, manager } = await startSession([
+		fauxAssistantMessage(fauxToolCall("agent_start", { agents: [{ task: "quick job", name: "quick" }], wait: false })),
+		async () => {
+			await until(() => !manager().get("quick")!.busy);
+			return fauxAssistantMessage(fauxToolCall("agent_wait", {}));
+		},
+		(context) => {
+			results.push(toolResults(context).at(-1) ?? "");
+			return fauxAssistantMessage(fauxToolCall("agent_wait", { names: ["quick"] }));
+		},
+		(context) => {
+			results.push(toolResults(context).at(-1) ?? "");
+			return fauxAssistantMessage(fauxToolCall("agent_stop", { names: ["quick"] }));
+		},
+		fauxAssistantMessage(fauxToolCall("agent_wait", {})),
+		(context) => {
+			results.push(toolResults(context).at(-1) ?? "");
+			return fauxAssistantMessage("Done.");
+		},
+	]);
+	try {
+		await session.prompt("Run one quick agent.");
+		assert.match(results[0]!, /^No agents are running\. Already finished: quick\. Use agent_wait with a name/);
+		assert.equal(results[1], "## quick (worker)\nDone: quick job");
+		assert.equal(results[2], "No agents are running.");
 	} finally {
 		await close();
 	}

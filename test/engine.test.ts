@@ -3,12 +3,12 @@
  * test extension (a faux model), so no account or network is involved.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { AgentType } from "../src/agent-types.ts";
 import { AgentManager } from "../src/manager.ts";
+import { tempDir } from "./fixtures/temp-dir.ts";
 
 const CLI = join(import.meta.dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 const FIXTURE = join(import.meta.dirname, "fixtures", "scripted-child.ts");
@@ -20,7 +20,7 @@ const types: AgentType[] = [
 const SUBAGENTS = join(import.meta.dirname, "..", "src", "index.ts");
 
 function setup(script: string, answer: { confirmed?: boolean } = {}, withProgressTool = false, extra: { forgetClosedAfterMs?: number } = {}) {
-	const agentDir = mkdtempSync(join(tmpdir(), "psa-agent-"));
+	const agentDir = tempDir("psa-agent-");
 	writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ faux: { type: "api_key", key: "x" } }));
 	const questions: string[] = [];
 	const manager = new AgentManager({

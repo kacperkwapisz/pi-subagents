@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { conversationSnapshot, writeConversation } from "../src/context.ts";
+import { tempDir } from "./fixtures/temp-dir.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -31,7 +31,7 @@ test("the snapshot keeps the conversation but drops the system prompt, unanswere
 });
 
 test("the snapshot is written into the agent's session file and reads back the same", () => {
-	const dir = mkdtempSync(join(tmpdir(), "psa-context-"));
+	const dir = tempDir("psa-context-");
 	const file = join(dir, "agent.jsonl");
 	writeFileSync(file, "", { mode: 0o600 });
 	const messages = conversationSnapshot({

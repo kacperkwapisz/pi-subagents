@@ -98,6 +98,13 @@ function report(agents: Subagent[], extra: string[] = []): string {
 	return parts.join("\n\n");
 }
 
+/** For a wait without names when no agent is running: an agent may have finished just before it. */
+function nothingRunning(agents: Subagent[]): string {
+	const finished = agents.filter((agent) => agent.state !== "stopped").map((agent) => agent.info.name);
+	if (finished.length === 0) return "No agents are running.";
+	return `No agents are running. Already finished: ${finished.join(", ")}. Use agent_wait with a name to read an answer you don't have yet.`;
+}
+
 const checkInParameter = Type.Optional(
 	Type.Number({
 		minimum: 1,
@@ -218,7 +225,7 @@ export function registerTools(pi: ExtensionAPI, manager: AgentManager): void {
 				? params.names.map((name) => manager.get(name)).filter((agent): agent is Subagent => !!agent)
 				: manager.list().filter((agent) => agent.busy);
 			const missing = (params.names ?? []).filter((name) => !manager.get(name));
-			if (agents.length === 0) return text(missing.length ? `No agent named ${missing.join(", ")}.` : "No agents are running.");
+			if (agents.length === 0) return text(missing.length ? `No agent named ${missing.join(", ")}.` : nothingRunning(manager.list()));
 			await waitFor(agents, signal, onUpdate, ctx, params.checkIn);
 			await annotateFailures(pi.events, agents);
 			return text(report(agents, missing.map((name) => `No agent named ${name}.`)), agents);

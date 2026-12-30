@@ -5,8 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -15,6 +14,7 @@ import { createPiSubagents, RESTORED_MESSAGE } from "../src/index.ts";
 import { AgentManager, type ManagerOptions, RESUME_MESSAGE } from "../src/manager.ts";
 import { type AgentRecord, readRegistry, type Registry, writeRegistry } from "../src/registry.ts";
 import { RpcChild } from "../src/rpc.ts";
+import { tempDir } from "./fixtures/temp-dir.ts";
 
 const CLI = join(import.meta.dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 const FIXTURE = join(import.meta.dirname, "fixtures", "scripted-child.ts");
@@ -22,7 +22,7 @@ const SUBAGENTS = join(import.meta.dirname, "..", "src", "index.ts");
 const types: AgentType[] = [{ name: "worker", description: "does work", systemPrompt: "You are a worker.", source: "bundled" }];
 
 function agentDir() {
-	const dir = mkdtempSync(join(tmpdir(), "psa-restart-"));
+	const dir = tempDir("psa-restart-");
 	writeFileSync(join(dir, "auth.json"), JSON.stringify({ faux: { type: "api_key", key: "x" } }));
 	return dir;
 }
