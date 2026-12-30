@@ -109,7 +109,8 @@ test("agents started without waiting are collected with agent_wait, messaged, li
 		fauxAssistantMessage(fauxToolCall("agent_start", { agents: [{ task: "first job", name: "helper" }], wait: false })),
 		record(fauxAssistantMessage(fauxToolCall("agent_wait", { names: ["helper"] }))),
 		record(fauxAssistantMessage(fauxToolCall("agent_send", { name: "helper", message: "second job" }))),
-		record(fauxAssistantMessage(fauxToolCall("agent_wait", {}))),
+		// By name: this agent answers at once, so it may be done before the wait starts.
+		record(fauxAssistantMessage(fauxToolCall("agent_wait", { names: ["helper"] }))),
 		record(fauxAssistantMessage(fauxToolCall("agent_list", {}))),
 		record(fauxAssistantMessage(fauxToolCall("agent_stop", { names: ["helper", "ghost"] }))),
 		record(fauxAssistantMessage("All done.")),
@@ -123,6 +124,29 @@ test("agents started without waiting are collected with agent_wait, messaged, li
 		assert.equal(last(3), "## helper (worker)\nDone: second job");
 		assert.match(last(4), /^helper \(worker\): idle, done; faux\/faux-1; \d+ in \/ \d+ out$/);
 		assert.equal(last(5), "Stopped helper. No agent named ghost.");
+	} finally {
+		await close();
+	}
+});
+
+test("agent_wait without names waits for every agent still running", { timeout: 90_000 }, async () => {
+	let answer = "";
+	const { session, close } = await startSession(
+		[
+			fauxAssistantMessage(fauxToolCall("agent_start", { agents: [{ task: "job one", name: "one" }, { task: "job two", name: "two" }], wait: false })),
+			fauxAssistantMessage(fauxToolCall("agent_wait", {})),
+			(context) => {
+				answer = toolResults(context).at(-1) ?? "";
+				return fauxAssistantMessage("Both are done.");
+			},
+		],
+		undefined,
+		"slow", // still working when the wait starts
+	);
+	try {
+		await session.prompt("Run two jobs in the background, then wait.");
+		assert.match(answer, /## one \(worker\)\nword word/);
+		assert.match(answer, /## two \(worker\)\nword word/);
 	} finally {
 		await close();
 	}
@@ -324,7 +348,7 @@ test("a failed agent's answer says what the provider's status page says", { time
 
 test("without pi-subscription-usage a failure is reported at once", { timeout: 90_000 }, async () => {
 	let answer = "";
-	const { session, close } = await startSession(
+	const { session, close, manager } = await startSession(
 		[
 			fauxAssistantMessage(fauxToolCall("agent_start", { agents: [{ task: "anything", name: "unlucky" }] })),
 			(context) => {
@@ -338,7 +362,9 @@ test("without pi-subscription-usage a failure is reported at once", { timeout: 9
 	try {
 		const started = Date.now();
 		await session.prompt("Start an agent.");
-		assert.ok(Date.now() - started < 3_000, "no wait for a status that isn't coming");
+		// Not counting the agent's own run, which is mostly its Pi starting (slow on a busy machine).
+		const afterRun = Date.now() - started - manager().get("unlucky")!.elapsedMs;
+		assert.ok(afterRun < 3_000, `no wait for a status that isn't coming (took ${afterRun} ms)`);
 		assert.match(answer, /: failed\nYou've hit your usage limit\.$/);
 	} finally {
 		await close();
